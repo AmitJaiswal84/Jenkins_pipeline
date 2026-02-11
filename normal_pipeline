@@ -1,0 +1,54 @@
+pipeline {
+    agent {
+        node {
+            label 'LMS-PROD'
+            customWorkspace "/mnt/vol/jenkins/${env.JOB_NAME}"
+        }
+    }
+
+    tools {
+        nodejs "20.14.0"
+    }
+
+    environment {
+        GIT_URL        = 'https://github.com/worldfellow/pashuCertficateClient'
+        GIT_BRANCH     = 'main_cet'
+        GIT_CREDS      = 'github-jenkins'
+        PORT           = '3001'
+    }
+
+    stages {
+
+        stage('Git checkout') {
+            steps {
+                    git branch: "${env.GIT_BRANCH}",
+                        credentialsId: "${env.GIT_CREDS}",
+                        url: "${env.GIT_URL}"
+                }
+            }
+
+        stage('Install Dependencies') {
+            steps {
+                    sh 'npm install --force'
+                    sh ''' npm install express@4 --force
+                           npm install morgan --force
+                           npm install compression --force
+                           npm install memory-cache --force'''
+                }
+            }
+
+        stage('Build') {
+            steps {
+                    sh 'npm run build'
+            }
+        }
+
+        stage('Restart Server') {
+            steps {
+                script {
+                    sh '/root/.nvm/versions/node/v20.14.0/bin/pm2 restart CetLmsClient --update-env'
+                }
+            }
+        }
+    }
+}
