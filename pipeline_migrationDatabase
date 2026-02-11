@@ -1,0 +1,95 @@
+pipeline {
+    agent {
+        node {
+            label 'SOL-LIVE'
+            customWorkspace "/mnt/vol/jenkins/${env.JOB_NAME}"
+        }
+    }
+
+    tools {
+        nodejs "20.19.4"
+    }
+
+    parameters {
+        booleanParam(
+            name: 'RUN_MIGRATIONS',
+            defaultValue: false,
+            description: 'Run new database migrations'
+        )
+        booleanParam(
+            name: 'REVERT_MIGRATION',
+            defaultValue: false,
+            description: 'Revert last executed migration (one step back)'
+        )
+    }
+
+    stages {
+
+        stage('Validate Migration Options') {
+            steps {
+                script {
+                    if (params.RUN_MIGRATIONS && params.REVERT_MIGRATION) {
+                        error "❌ You cannot RUN and REVERT migrations at the same time."
+                    }
+
+                    if (!params.RUN_MIGRATIONS && !params.REVERT_MIGRATION) {
+                        echo "ℹ️ No migration action selected. Skipping migration stage."
+                    }
+                }
+            }
+        }
+
+        stage('Git Checkout') {
+            steps {
+                git branch: 'main',
+                    credentialsId: 'github-jenkins',
+                    url: 'https://github.com/worldfellow/ai-server'
+            }
+        }
+
+        stage('Install Dependencies') {
+            steps {
+                sh 'npm install'
+            }
+        }
+
+        stage('Run Database Migrations') {
+            when {
+                expression { params.RUN_MIGRATIONS }
+            }
+            steps {
+                echo "▶️ Running database migrations"
+                sh 'npm run migration:run'
+            }
+        }
+
+        stage('Revert Last Migration') {
+            when {
+                expression { params.REVERT_MIGRATION }
+            }
+            steps {
+                echo "⏪ Reverting last database migration (one step back)"
+                sh 'npm run migration:revert'
+            }
+        }
+
+        stage('Build') {
+            when {
+                expression { params.RUN_MIGRATIONS || params.REVERT_MIGRATION }
+            }
+            steps {
+                sh 'npm run build'
+            }
+        }
+
+        stage('Restart Server with PM2') {
+            when {
+                expression { params.RUN_MIGRATIONS || params.REVERT_MIGRATION }
+            }
+            steps {
+                sh '/root/.nvm/versions/node/v20.19.4/bin/pm2 restart ai-lms-Server'
+                sh '/root/.nvm/versions/node/v20.19.4/bin/pm2 save'
+            }
+        }
+    }
+}
