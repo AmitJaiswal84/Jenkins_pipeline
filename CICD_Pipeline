@@ -1,0 +1,377 @@
+pipeline {
+    agent {
+        node {
+            label 'SOL-DEV'
+            customWorkspace "/mnt/vol/jenkins/${env.JOB_NAME}"
+        }
+    }
+
+    tools {
+        nodejs '22.1.0'
+    }
+
+    environment {
+        SCANNER_HOME = tool 'sonar-scanner'
+
+        // TODO: set these or configure via Jenkins credentials if you want
+        // For email-ext and Slack, you mainly configure globally in Jenkins,
+        // these are just examples if you want to use env.
+        NOTIFY_EMAIL = 'devops@edulab.in'        // TODO change
+        SLACK_CHANNEL = '#devops-alerts'           // TODO change
+    }
+
+    stages {
+
+        /* ---------------------------
+              SOURCE + BUILD
+        ----------------------------- */
+        stage('Git Checkout') {
+            steps {
+                git branch: 'main', url: 'https://github.com/AmitJaiswal84/3-Tier-DevSecOps-Mega-Project.git'
+            }
+        }
+
+        stage('Frontend Compilation') {
+            steps {
+                dir('client') {
+                    sh '''
+                        npm install
+                        npm run build
+                    '''
+                }
+            }
+        }
+
+        stage('Backend Compilation') {
+            steps {
+                dir('api') {
+                    sh '''
+                        find . -name "*.js" -exec node --check {} +
+                        npm install
+                    '''
+                }
+            }
+        }
+
+        /* ---------------------------
+             SECRETS SCAN - GITLEAKS
+        ----------------------------- */
+        stage("Install GitLeaks") {
+            steps {
+                sh '''
+                if ! command -v gitleaks >/dev/null 2>&1; then
+                    echo "Installing GitLeaks..."
+
+                    LATEST=$(curl -s https://api.github.com/repos/gitleaks/gitleaks/releases/latest \
+                             | grep browser_download_url \
+                             | grep linux_x64.tar.gz \
+                             | cut -d '"' -f 4)
+
+                    wget "$LATEST" -O gitleaks.tar.gz
+                    tar -xzf gitleaks.tar.gz
+
+                    BIN=$(find . -type f -name "gitleaks" | head -n 1)
+
+                    chmod +x "$BIN"
+                    sudo mv "$BIN" /usr/local/bin/gitleaks
+                fi
+
+                gitleaks version
+                '''
+            }
+        }
+
+        stage('GitLeaks Scan') {
+            steps {
+                sh 'gitleaks detect --source ./client --exit-code 1'
+                sh 'gitleaks detect --source ./api --exit-code 1'
+            }
+        }
+
+        /* ---------------------------
+                SAST - SONARQUBE
+        ----------------------------- */
+        stage('SonarQube Analysis') {
+            steps {
+                withSonarQubeEnv('sonar') {
+                    sh '''
+                        $SCANNER_HOME/bin/sonar-scanner \
+                        -Dsonar.projectKey=NodeJS-Project \
+                        -Dsonar.projectName=NodeJS-Project \
+                        -Dsonar.sources=./api,./client \
+                        -Dsonar.exclusions=node_modules/**,build/**,dist/** \
+                        -Dsonar.sourceEncoding=UTF-8
+                    '''
+                }
+            }
+        }
+
+        /* ---------------------------
+          SCA - OWASP DEPENDENCY CHECK
+        ----------------------------- */
+        // stage("OWASP Dependency Check") {
+        //     steps {
+        //         script {
+        //             // TODO: if you use a suppression file, put it under repo and update path below.
+        //             dependencyCheck additionalArguments: '''
+        //                 --scan ./ \
+        //                 --out ./dependency-check-report \
+        //                 --format XML --format HTML \
+        //                 --failOnCVSS 7
+        //             ''', odcInstallation: 'dc'
+
+        //             dependencyCheckPublisher pattern: 'dependency-check-report/dependency-check-report.xml'
+        //         }
+        //     }
+        // }
+
+        /* ---------------------------
+               SBOM - CYCLONEDX
+        ----------------------------- */
+        stage('Generate SBOM (CycloneDX)') {
+            steps {
+                sh '''
+                # Install CycloneDX generator (only first time this will take some time)
+                npm install -g @cyclonedx/bom || true
+
+                # Backend SBOM
+                cd api
+                cyclonedx-bom -o ../sbom-api.xml || true
+
+                # Frontend SBOM
+                cd ../client
+                cyclonedx-bom -o ../sbom-client.xml || true
+                '''
+            }
+        }
+
+        /* ---------------------------
+               TRIVY FS SCAN
+        ----------------------------- */
+        stage('Trivy FS Scan') {
+            steps {
+                sh 'trivy fs --format table -o fs-report.html .'
+            }
+        }
+
+        /* ---------------------------
+        BACKEND DOCKER BUILD + IMAGE SCAN + PUSH
+        ----------------------------- */
+        stage('Build-Tag & Push Backend Docker Image') {
+            steps {
+                script {
+                    withDockerRegistry(credentialsId: 'dockerhub') {
+                        dir('api') {
+                            sh 'docker build -t worldfellow/cibackend:latest .'
+                            sh 'trivy image --format table -o backend-image-report.html worldfellow/cibackend:latest'
+                            sh 'docker push worldfellow/cibackend:latest'
+                        }
+                    }
+                }
+            }
+        }
+
+        /* ---------------------------
+        FRONTEND DOCKER BUILD + IMAGE SCAN + PUSH
+        ----------------------------- */
+        stage('Build-Tag & Push Frontend Docker Image') {
+            steps {
+                script {
+                    withDockerRegistry(credentialsId: 'dockerhub') {
+                        dir('client') {
+                            sh 'docker build -t worldfellow/cifrontend:latest .'
+                            sh 'trivy image --format table -o frontend-image-report.html worldfellow/cifrontend:latest'
+                            sh 'docker push worldfellow/cifrontend:latest'
+                        }
+                    }
+                }
+            }
+        }
+
+        /* ---------------------------
+              AUTO DEPLOY TO DEV
+        ----------------------------- */
+        stage('Deployment To k8s') {
+            steps {
+                script {
+                    withKubeConfig([credentialsId: 'k8s-dev']) {
+                        sh '''
+                        kubectl apply -n ingress -f k8s-dev/ingress-service.yaml
+                        kubectl apply -n dev -f k8s-dev/mysql.yaml
+                        kubectl apply -n dev -f k8s-dev/backend.yaml
+                        kubectl apply -n dev -f k8s-dev/frontend.yaml
+                        kubectl apply -n dev -f k8s-dev/ingress.yaml
+                        '''
+                    }
+                }
+            }
+        }
+
+        /* ---------------------------
+           DAST - OWASP ZAP (against DEV)
+        ----------------------------- */
+       stage('OWASP ZAP DAST Scan') {
+            steps {
+                sh '''
+                mkdir -p zap-report
+        
+                docker run --rm \
+                  -v /mnt/vol/jenkins/MU-DEV/ci/zap-report:/zap/wrk \
+                  zaproxy/zap-stable \
+                  zap-baseline.py \
+                  -t http://192.168.90.179:90/login \
+                  -r zap-report.html \
+                  -I
+                '''
+            }
+        }
+
+
+        /* ---------------------------
+           MANUAL APPROVAL FOR PROD
+        ----------------------------- */
+        // stage('Manual Approval for Production') {
+        //     steps {
+        //         timeout(time: 1, unit: 'HOURS') {
+        //             input message: 'Approve deployment to PRODUCTION?', ok: 'Deploy'
+        //         }
+        //     }
+        // }
+
+        /* ---------------------------
+           BLUE/GREEN DEPLOY TO PROD
+        ----------------------------- */
+        // stage('Deployment To Prod (Rollout Deployment)') {
+        //     steps {
+        //         script {
+        //             withKubeConfig(
+        //                 caCertificate: '',
+        //                 clusterName: 'devopsshack-cluster',
+        //                 credentialsId: 'k8-prod-token',
+        //                 namespace: 'prod',
+        //                 restrictKubeConfigAccess: false,
+        //                 serverUrl: 'https://AFC6FCFF5360B30D5E8950396E38A8C4.gr7.ap-south-1.eks.amazonaws.com'
+        //             ) {
+
+        //                 // Apply manifests (assume they define backend-blue, backend-green, and a service with selector "version")
+        //                 sh '''
+        //                 kubectl apply -f k8s-prod/sc.yaml
+        //                 sleep 20
+        //                 kubectl apply -f k8s-prod/mysql.yaml -n prod
+        //                 kubectl apply -f k8s-prod/backend-blue.yaml -n prod
+        //                 kubectl apply -f k8s-prod/backend-green.yaml -n prod
+        //                 kubectl apply -f k8s-prod/frontend.yaml -n prod
+        //                 kubectl apply -f k8s-prod/ci.yaml
+        //                 kubectl apply -f k8s-prod/ingress.yaml -n prod
+        //                 sleep 30
+        //                 '''
+
+        //                 // TODO: adjust svc name and label key if different
+        //                 def currentVersion = sh(
+        //                     script: "kubectl get svc backend-live -n prod -o jsonpath='{.spec.selector.version}'",
+        //                     returnStdout: true
+        //                 ).trim()
+
+        //                 def newVersion = (currentVersion == 'blue') ? 'green' : 'blue'
+
+        //                 sh """
+        //                 echo 'Current live backend version: ${currentVersion}, switching to ${newVersion}'
+        //                 kubectl patch svc backend-live -n prod -p '{\"spec\": {\"selector\": {\"app\": \"backend\", \"version\": \"${newVersion}\"}}}'
+        //                 """
+        //             }
+        //         }
+        //     }
+        // }
+
+        /* ---------------------------
+               VERIFY PROD DEPLOYMENT
+        ----------------------------- */
+    //     stage('Verify Deployment To Prod') {
+    //         steps {
+    //             script {
+    //                 withKubeConfig(
+    //                     caCertificate: '',
+    //                     clusterName: 'devopsshack-cluster',
+    //                     credentialsId: 'k8-prod-token',
+    //                     namespace: 'prod',
+    //                     restrictKubeConfigAccess: false,
+    //                     serverUrl: 'https://AFC6FCFF5360B30D5E8950396E38A8C4.gr7.ap-south-1.eks.amazonaws.com'
+    //                 ) {
+    //                     // Basic health checks. You can extend with curl/liveness checks.
+    //                     sh 'kubectl get pods -n prod'
+    //                     sleep 20
+    //                     sh 'kubectl get ingress -n prod'
+    //                 }
+    //             }
+    //         }
+    //     }
+    // }
+
+    /* ---------------------------
+        NOTIFICATIONS & REPORTS
+    ----------------------------- */
+    post {
+        success {
+            // TODO: requires Slack plugin + email-ext plugin
+            script {
+                // Slack
+                try {
+                    slackSend channel: env.SLACK_CHANNEL,
+                              color: 'good',
+                              message: "✔ SUCCESS: ${env.JOB_NAME} #${env.BUILD_NUMBER} – Prod deployed."
+                } catch (err) {
+                    echo "Slack notification failed: ${err}"
+                }
+
+                // Email
+                try {
+                    emailext(
+                        to: env.NOTIFY_EMAIL,
+                        subject: "SUCCESS: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                        body: """\
+                        Pipeline SUCCESS.
+
+                        Job: ${env.JOB_NAME}
+                        Build: ${env.BUILD_NUMBER}
+                        """
+                    )
+                } catch (err) {
+                    echo "Email notification failed: ${err}"
+                }
+            }
+        }
+
+        failure {
+            script {
+                try {
+                    slackSend channel: env.SLACK_CHANNEL,
+                              color: 'danger',
+                              message: "❌ FAILED: ${env.JOB_NAME} #${env.BUILD_NUMBER}. Check Jenkins."
+                } catch (err) {
+                    echo "Slack notification failed: ${err}"
+                }
+
+                try {
+                    emailext(
+                        to: env.NOTIFY_EMAIL,
+                        subject: "FAILED: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                        body: """\
+                        Pipeline FAILED.
+
+                        Job: ${env.JOB_NAME}
+                        Build: ${env.BUILD_NUMBER}
+                        Check Jenkins console output.
+                        """
+                    )
+                } catch (err) {
+                    echo "Email notification failed: ${err}"
+                }
+            }
+        }
+
+        always {
+            // Example: archive key security reports so you can see them in Jenkins UI
+            archiveArtifacts artifacts: 'fs-report.html, backend-image-report.html, frontend-image-report.html, dependency-check-report/**, sbom-*.xml, zap-report/zap-report.html', fingerprint: true
+        }
+    }
+}
