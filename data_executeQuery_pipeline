@@ -1,0 +1,77 @@
+pipeline {
+    agent { label 'built-in' }
+
+    parameters {
+        choice(
+            name: 'DB_TARGET',
+            choices: ['sol_osm', 'solAdmissions', 'osm-v2'],
+            description: 'Select the database to query'
+        )
+        text(
+            name: 'Query',
+            defaultValue: 'SELECT * FROM college;',
+            description: 'Enter your SQL query'
+        )
+    }
+
+    environment {
+        // # --- sol_osm ---
+        DB_HOST_SOL_OSM = '27.107.117.77'
+        DB_PORT_SOL_OSM = '3313'
+        DB_NAME_SOL_OSM = 'sol_osm'
+
+        // # --- osm-v2 ---
+        DB_HOST_OSM_V2 = '27.107.117.77'
+        DB_PORT_OSM_V2 = '3313'
+        DB_NAME_OSM_V2 = 'osm-v2'
+
+        // # --- solAdmissions ---
+        DB_HOST_SOL_ADMISSIONS = '27.107.117.77'
+        DB_PORT_SOL_ADMISSIONS = '3312'
+        DB_NAME_SOL_ADMISSIONS = 'solAdmissions'
+    }
+
+    stages {
+        stage('Run MySQL Query') {
+            steps {
+                script {
+                    def host = ''
+                    def port = ''
+                    def dbname = ''
+
+                    if (params.DB_TARGET == 'sol_osm') {
+                        host = env.DB_HOST_SOL_OSM
+                        port = env.DB_PORT_SOL_OSM
+                        dbname = env.DB_NAME_SOL_OSM
+
+                    } else if (params.DB_TARGET == 'osm-v2') {
+                        host = env.DB_HOST_OSM_V2
+                        port = env.DB_PORT_OSM_V2
+                        dbname = env.DB_NAME_OSM_V2
+
+                    } else if (params.DB_TARGET == 'solAdmissions') {
+                        host = env.DB_HOST_SOL_ADMISSIONS
+                        port = env.DB_PORT_SOL_ADMISSIONS
+                        dbname = env.DB_NAME_SOL_ADMISSIONS
+
+                    } else {
+                        error("Unknown DB_TARGET: ${params.DB_TARGET}")
+                    }
+
+                    withCredentials([usernamePassword(credentialsId: 'kumar', usernameVariable: 'DB_USER', passwordVariable: 'DB_PASS')]) {
+                        withEnv([
+                            "HOST=${host}",
+                            "PORT=${port}",
+                            "DBNAME=${dbname}",
+                            "QUERY=${params.Query}"
+                        ]) {
+                            sh """
+                                mysql -u "$DB_USER" -p"$DB_PASS" -h "$HOST" -P "$PORT" "$DBNAME" --table -e "$QUERY"
+                            """
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
